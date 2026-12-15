@@ -3,8 +3,9 @@ use std::{fmt, io::Read};
 /// Buffered byte input with lookahead over a reader.
 ///
 /// Lookahead can read ahead from the underlying reader while leaving the
-/// logical position unchanged. Only [`consume`](Self::consume) advances that
-/// position. If a reader returns zero bytes, this input treats it as EOF.
+/// logical position unchanged. [`consume`](Self::consume) and
+/// [`expect`](Self::expect) can advance that position. If a reader returns
+/// zero bytes, this input treats it as EOF.
 ///
 /// # Examples
 ///
@@ -35,6 +36,12 @@ pub enum Error {
     InvalidCapacity,
     /// The requested exact lookahead length was zero.
     InvalidSliceSize,
+    /// The byte pattern was empty.
+    EmptyPattern,
+    /// The next bytes did not match the expected pattern.
+    PatternMismatch,
+    /// No match was found at an offset that fits in the output slice.
+    OutputTooSmall,
     /// The consume count was zero or the peek offset was `usize::MAX`.
     InvalidBytesCount,
     /// The input ended before the requested number of bytes was available.
@@ -54,6 +61,9 @@ impl fmt::Display for Error {
         match self {
             Self::InvalidCapacity => formatter.write_str("read buffer capacity must be nonzero"),
             Self::InvalidSliceSize => formatter.write_str("exact lookahead length must be nonzero"),
+            Self::EmptyPattern => formatter.write_str("byte pattern must be nonempty"),
+            Self::PatternMismatch => formatter.write_str("input does not match expected bytes"),
+            Self::OutputTooSmall => formatter.write_str("output slice is too small for lookahead"),
             Self::InvalidBytesCount => formatter.write_str("invalid consume count or peek offset"),
             Self::UnexpectedEof => formatter.write_str("unexpected end of input"),
             Self::IO(error) => write!(formatter, "input read failed: {error}"),
@@ -144,13 +154,43 @@ impl<R: Read> BufInput<R> {
         }
 
         let first = *self.buffered_byte(self.position);
-        self.position += count;
-        if self.position >= self.carry_buffer.len() {
-            self.position -= self.carry_buffer.len();
-            self.carry_buffer.clear();
+        self.advance(count);
+        Ok(Some(first))
+    }
+
+    /// Consumes the next `pattern.len()` bytes if they match `pattern`.
+    ///
+    /// On any error, the logical input position remains unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::EmptyPattern` if `pattern` is empty,
+    /// `Error::UnexpectedEof` if fewer than `pattern.len()` bytes remain,
+    /// `Error::PatternMismatch` if the next bytes differ from `pattern`,
+    /// or `Error::IO` if the underlying reader fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use bufinput::BufInput;
+    ///
+    /// let mut input = BufInput::with_capacity(&b"key::value"[..], 2).unwrap();
+    /// input.expect(b"key::").unwrap();
+    /// assert_eq!(input.current().unwrap(), Some(&b'v'));
+    /// ```
+    pub fn expect(&mut self, pattern: &[u8]) -> Result<(), Error> {
+        if pattern.is_empty() {
+            return Err(Error::EmptyPattern);
         }
 
-        Ok(Some(first))
+        let (carry, read) = self.peek_exact_parts(pattern.len())?;
+        let (expected_carry, expected_read) = pattern.split_at(carry.len());
+        if carry != expected_carry || read != expected_read {
+            return Err(Error::PatternMismatch);
+        }
+
+        self.advance(pattern.len());
+        Ok(())
     }
 
     /// Copies the next `count` bytes into a new vector without consuming them.
@@ -182,6 +222,72 @@ impl<R: Read> BufInput<R> {
         out_carry.copy_from_slice(carry);
         out_read.copy_from_slice(read);
         Ok(())
+    }
+
+    /// Copies the bytes before the first occurrence of `pattern` into `out`.
+    ///
+    /// Returns `Ok(Some(n))` with the bytes in `out[..n]`, excluding the pattern.
+    /// The rest of `out` is unchanged. A match at the current position returns
+    /// `Ok(Some(0))`, even if `out` is empty.
+    ///
+    /// Only match offsets up to and including `out.len()` are checked.
+    /// Returns `Ok(None)` if EOF leaves too few bytes to check the next offset.
+    /// The logical input position never advances, and `out` is unchanged on
+    /// `Ok(None)` or any error.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::EmptyPattern` if `pattern` is empty,
+    /// `Error::OutputTooSmall` if all offsets through `out.len()` can be checked
+    /// and none match, or `Error::IO` if the underlying reader fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use bufinput::BufInput;
+    ///
+    /// let mut input = BufInput::with_capacity(&b"key::value"[..], 2).unwrap();
+    /// let mut out = [0; 8];
+    /// let n = input.peek_until_into(&mut out, b"::").unwrap().unwrap();
+    /// assert_eq!(&out[..n], b"key");
+    /// assert_eq!(input.current().unwrap(), Some(&b'k'));
+    /// ```
+    pub fn peek_until_into(
+        &mut self,
+        out: &mut [u8],
+        pattern: &[u8],
+    ) -> Result<Option<usize>, Error> {
+        if pattern.is_empty() {
+            return Err(Error::EmptyPattern);
+        }
+
+        for offset in 0..=out.len() {
+            if !self.fill_to(offset + pattern.len())? {
+                return Ok(None);
+            }
+
+            let start = self.position + offset;
+            let matches = pattern
+                .iter()
+                .enumerate()
+                .all(|(index, byte)| self.buffered_byte(start + index) == byte);
+            if matches {
+                if offset != 0 {
+                    self.peek_exact_into(&mut out[..offset])?;
+                }
+                return Ok(Some(offset));
+            }
+        }
+
+        Err(Error::OutputTooSmall)
+    }
+
+    fn advance(&mut self, count: usize) {
+        self.position += count;
+        if self.position >= self.carry_buffer.len() {
+            self.position -= self.carry_buffer.len();
+            self.carry_buffer.clear();
+        }
     }
 
     fn peek_exact_parts(&mut self, count: usize) -> Result<(&[u8], &[u8]), Error> {
@@ -397,6 +503,30 @@ mod tests {
         assert_eq!(input.peek(0).unwrap(), None);
     }
 
+    #[test]
+    fn expect_checks_across_reads_and_consumes_only_a_full_match() {
+        let mut input = input(b"xabc!", 2);
+
+        assert_eq!(input.consume(1).unwrap(), Some(b'x'));
+        assert!(matches!(input.expect(b"ab?"), Err(Error::PatternMismatch)));
+        assert_eq!(input.current().unwrap(), Some(&b'a'));
+
+        input.expect(b"abc").unwrap();
+        assert_eq!(input.current().unwrap(), Some(&b'!'));
+        input.expect(b"!").unwrap();
+        assert_eq!(input.current().unwrap(), None);
+    }
+
+    #[test]
+    fn expect_does_not_consume_on_empty_pattern_or_short_input() {
+        let mut input = input(b"ab", 1);
+
+        assert!(matches!(input.expect(b""), Err(Error::EmptyPattern)));
+        assert!(matches!(input.expect(b"abc"), Err(Error::UnexpectedEof)));
+        input.expect(b"ab").unwrap();
+        assert_eq!(input.current().unwrap(), None);
+    }
+
     struct ShortReader {
         bytes: Cursor<Vec<u8>>,
         max_chunk: usize,
@@ -483,6 +613,72 @@ mod tests {
         assert_eq!(input.current().unwrap(), Some(&b'a'));
     }
 
+    #[test]
+    fn peek_until_into_finds_first_match_across_reads_without_consuming() {
+        let mut input = input(b"xkey::value::", 5);
+        let mut out = [b'?'; 8];
+
+        assert_eq!(input.consume(1).unwrap(), Some(b'x'));
+        assert_eq!(input.peek_until_into(&mut out, b"::").unwrap(), Some(3));
+        assert_eq!(&out, b"key?????");
+        assert_eq!(input.current().unwrap(), Some(&b'k'));
+        assert_eq!(input.consume(3).unwrap(), Some(b'k'));
+        assert_eq!(input.peek_exact(2).unwrap(), b"::");
+    }
+
+    #[test]
+    fn peek_until_into_accepts_matches_at_both_output_boundaries() {
+        let mut input = input(b"aaaaab", 1);
+        let mut out = [b'?'; 2];
+
+        assert_eq!(input.peek_until_into(&mut out, b"aaab").unwrap(), Some(2));
+        assert_eq!(&out, b"aa");
+        assert_eq!(input.consume(2).unwrap(), Some(b'a'));
+        assert_eq!(input.peek_until_into(&mut [], b"aaab").unwrap(), Some(0));
+        assert_eq!(input.current().unwrap(), Some(&b'a'));
+    }
+
+    #[test]
+    fn peek_until_into_reports_eof_with_partial_pattern() {
+        let mut input = input(b"key:", 2);
+        let mut out = [b'?'; 3];
+
+        assert_eq!(input.peek_until_into(&mut out, b"::").unwrap(), None);
+        assert_eq!(&out, b"???");
+        assert_eq!(input.peek_exact(4).unwrap(), b"key:");
+    }
+
+    #[test]
+    fn peek_until_into_stops_when_the_output_limit_is_reached() {
+        let mut input = input(b"key::value", 1);
+        let mut out = [b'?'; 2];
+
+        assert!(matches!(
+            input.peek_until_into(&mut out, b"::"),
+            Err(Error::OutputTooSmall)
+        ));
+        assert_eq!(&out, b"??");
+        assert_eq!(input.available(), 4);
+        assert_eq!(input.current().unwrap(), Some(&b'k'));
+
+        let mut larger = [0; 3];
+        assert_eq!(input.peek_until_into(&mut larger, b"::").unwrap(), Some(3));
+        assert_eq!(&larger, b"key");
+    }
+
+    #[test]
+    fn peek_until_into_rejects_an_empty_pattern() {
+        let mut input = input(b"a", 1);
+        let mut out = *b"?";
+
+        assert!(matches!(
+            input.peek_until_into(&mut out, b""),
+            Err(Error::EmptyPattern)
+        ));
+        assert_eq!(&out, b"?");
+        assert_eq!(input.available(), 0);
+    }
+
     struct ErrorOnceReader {
         bytes: Cursor<&'static [u8]>,
         error: Option<io::ErrorKind>,
@@ -497,6 +693,25 @@ mod tests {
             }
             self.bytes.read(out)
         }
+    }
+
+    #[test]
+    fn peek_until_into_can_retry_after_an_io_error() {
+        let reader = ErrorOnceReader {
+            bytes: Cursor::new(b"key::value"),
+            error: Some(io::ErrorKind::WouldBlock),
+        };
+        let mut input = BufInput::with_capacity(reader, 2).unwrap();
+        let mut out = [b'?'; 3];
+
+        assert!(matches!(
+            input.peek_until_into(&mut out, b"::"),
+            Err(Error::IO(error)) if error.kind() == io::ErrorKind::WouldBlock
+        ));
+        assert_eq!(&out, b"???");
+        assert_eq!(input.current().unwrap(), Some(&b'k'));
+        assert_eq!(input.peek_until_into(&mut out, b"::").unwrap(), Some(3));
+        assert_eq!(&out, b"key");
     }
 
     #[test]

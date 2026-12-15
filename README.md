@@ -20,6 +20,18 @@ assert_eq!(input.consume(2).unwrap(), Some(b'a'));
 assert_eq!(input.current().unwrap(), Some(&b'c'));
 ```
 
+To look ahead to a multi-byte delimiter:
+
+```rust
+use bufinput::BufInput;
+
+let mut input = BufInput::with_capacity(&b"key::value"[..], 2).unwrap();
+let mut bytes = [0; 8];
+let n = input.peek_until_into(&mut bytes, b"::").unwrap().unwrap();
+assert_eq!(&bytes[..n], b"key");
+assert_eq!(input.current().unwrap(), Some(&b'k'));
+```
+
 ## API at a glance
 
 | Method | Behavior |
@@ -30,9 +42,13 @@ assert_eq!(input.current().unwrap(), Some(&b'c'));
 | `peek(offset)` | Returns the byte at a zero-based offset without consuming it. |
 | `peek_exact(count)` | Copies exactly `count` bytes into a new `Vec<u8>` without consuming them. |
 | `peek_exact_into(out)` | Fills a caller-provided slice without consuming bytes or allocating a result vector. |
+| `peek_until_into(out, pattern)` | Copies bytes before the first match into `out` without consuming them and returns `Ok(Some(n))` with the number copied. |
 | `consume(count)` | Advances by `count` bytes and returns the first byte consumed. If too few bytes remain, returns `Ok(None)` and leaves the position unchanged. |
+| `expect(pattern)` | Consumes the next bytes if they match `pattern` and returns `Ok(())`. A mismatch returns `Error::PatternMismatch`. Any error leaves the position unchanged. |
 
 `current()` and `peek()` return `Ok(None)` when the requested byte is at or past EOF. The exact lookahead methods return `Error::UnexpectedEof` if there are too few bytes. If `peek_exact_into()` returns an error, the output slice is unchanged.
+
+`peek_until_into()` checks match offsets up to and including `out.len()`. A match at the current position returns `Ok(Some(0))`. If EOF leaves too few bytes to check the next offset, it returns `Ok(None)`; if all allowed offsets are checked without a match, it returns `Error::OutputTooSmall`. An empty pattern returns `Error::EmptyPattern`. On `Ok(None)` or any error, `out` is unchanged.
 
 The read buffer size does not limit lookahead. When a request crosses the buffer boundary, `BufInput` preserves any unread bytes in a secondary buffer before refilling the primary buffer.
 
