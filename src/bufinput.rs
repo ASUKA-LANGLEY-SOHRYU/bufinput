@@ -40,9 +40,9 @@ pub enum Error {
     EmptyPattern,
     /// The next bytes did not match the expected pattern.
     PatternMismatch,
-    /// No match was found at an offset that fits in the output slice.
+    /// No match was found within the permitted output length.
     OutputTooSmall,
-    /// The consume count was zero or the peek offset was `usize::MAX`.
+    /// The consume count was zero or a lookahead length overflowed.
     InvalidBytesCount,
     /// The input ended before the requested number of bytes was available.
     UnexpectedEof,
@@ -63,7 +63,7 @@ impl fmt::Display for Error {
             Self::InvalidSliceSize => formatter.write_str("exact lookahead length must be nonzero"),
             Self::EmptyPattern => formatter.write_str("byte pattern must be nonempty"),
             Self::PatternMismatch => formatter.write_str("input does not match expected bytes"),
-            Self::OutputTooSmall => formatter.write_str("output slice is too small for lookahead"),
+            Self::OutputTooSmall => formatter.write_str("no match within the output length limit"),
             Self::InvalidBytesCount => formatter.write_str("invalid consume count or peek offset"),
             Self::UnexpectedEof => formatter.write_str("unexpected end of input"),
             Self::IO(error) => write!(formatter, "input read failed: {error}"),
@@ -224,6 +224,41 @@ impl<R: Read> BufInput<R> {
         Ok(())
     }
 
+    /// Returns the bytes before the first occurrence of `pattern` in a new vector.
+    ///
+    /// `max_len` limits the number of bytes returned, excluding the pattern.
+    /// A match starting at offset `max_len` is allowed. A match at the current
+    /// position returns an empty vector, even if `max_len` is zero.
+    /// The vector is allocated only after a match is found.
+    ///
+    /// Returns `Ok(None)` if EOF leaves too few bytes to check the next offset.
+    /// The logical input position never advances.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::EmptyPattern` if `pattern` is empty,
+    /// `Error::OutputTooSmall` if all offsets through `max_len` can be checked
+    /// and none match, `Error::InvalidBytesCount` if a candidate's end offset
+    /// overflows, or `Error::IO` if the underlying reader fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use bufinput::BufInput;
+    ///
+    /// let mut input = BufInput::with_capacity(&b"key::value"[..], 2).unwrap();
+    /// let bytes = input.peek_until(b"::", 3).unwrap().unwrap();
+    /// assert_eq!(bytes, b"key");
+    /// assert_eq!(input.current().unwrap(), Some(&b'k'));
+    /// ```
+    pub fn peek_until(&mut self, pattern: &[u8], max_len: usize) -> Result<Option<Vec<u8>>, Error> {
+        match self.find_pattern(pattern, max_len)? {
+            Some(0) => Ok(Some(Vec::new())),
+            Some(count) => self.peek_exact(count).map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// Copies the bytes before the first occurrence of `pattern` into `out`.
     ///
     /// Returns `Ok(Some(n))` with the bytes in `out[..n]`, excluding the pattern.
@@ -257,12 +292,25 @@ impl<R: Read> BufInput<R> {
         out: &mut [u8],
         pattern: &[u8],
     ) -> Result<Option<usize>, Error> {
+        let Some(count) = self.find_pattern(pattern, out.len())? else {
+            return Ok(None);
+        };
+        if count != 0 {
+            self.peek_exact_into(&mut out[..count])?;
+        }
+        Ok(Some(count))
+    }
+
+    fn find_pattern(&mut self, pattern: &[u8], max_offset: usize) -> Result<Option<usize>, Error> {
         if pattern.is_empty() {
             return Err(Error::EmptyPattern);
         }
 
-        for offset in 0..=out.len() {
-            if !self.fill_to(offset + pattern.len())? {
+        for offset in 0..=max_offset {
+            let end = offset
+                .checked_add(pattern.len())
+                .ok_or(Error::InvalidBytesCount)?;
+            if !self.fill_to(end)? {
                 return Ok(None);
             }
 
@@ -272,9 +320,6 @@ impl<R: Read> BufInput<R> {
                 .enumerate()
                 .all(|(index, byte)| self.buffered_byte(start + index) == byte);
             if matches {
-                if offset != 0 {
-                    self.peek_exact_into(&mut out[..offset])?;
-                }
                 return Ok(Some(offset));
             }
         }
@@ -610,6 +655,32 @@ mod tests {
             input.peek_exact_into(&mut []),
             Err(Error::InvalidSliceSize)
         ));
+        assert_eq!(input.current().unwrap(), Some(&b'a'));
+    }
+
+    #[test]
+    fn peek_until_respects_limit_and_returns_an_owned_prefix() {
+        let mut input = input(b"key::value", 1);
+
+        assert!(matches!(
+            input.peek_until(b"::", 2),
+            Err(Error::OutputTooSmall)
+        ));
+        assert_eq!(input.available(), 4);
+
+        let bytes = input.peek_until(b"::", 3).unwrap().unwrap();
+        input.expect(b"key").unwrap();
+        assert_eq!(bytes, b"key");
+        assert_eq!(input.current().unwrap(), Some(&b':'));
+        assert_eq!(input.peek_until(b"::", 0).unwrap(), Some(Vec::new()));
+    }
+
+    #[test]
+    fn peek_until_does_not_allocate_for_the_limit() {
+        let mut input = input(b"a::b", 1);
+
+        assert_eq!(input.peek_until(b"::", usize::MAX).unwrap().unwrap(), b"a");
+        assert_eq!(input.peek_until(b"!", usize::MAX).unwrap(), None);
         assert_eq!(input.current().unwrap(), Some(&b'a'));
     }
 

@@ -42,6 +42,7 @@ assert_eq!(input.current().unwrap(), Some(&b'k'));
 | `peek(offset)` | Returns the byte at a zero-based offset without consuming it. |
 | `peek_exact(count)` | Copies exactly `count` bytes into a new `Vec<u8>` without consuming them. |
 | `peek_exact_into(out)` | Fills a caller-provided slice without consuming bytes or allocating a result vector. |
+| `peek_until(pattern, max_len)` | Returns the bytes before the first match as `Ok(Some(Vec<u8>))`, without consuming them. The result is limited to `max_len` bytes, excluding the pattern. |
 | `peek_until_into(out, pattern)` | Copies bytes before the first match into `out` without consuming them and returns `Ok(Some(n))` with the number copied. |
 | `consume(count)` | Advances by `count` bytes and returns the first byte consumed. If too few bytes remain, returns `Ok(None)` and leaves the position unchanged. |
 | `expect(pattern)` | Consumes the next bytes if they match `pattern` and returns `Ok(())`. A mismatch returns `Error::PatternMismatch`. Any error leaves the position unchanged. |
@@ -49,6 +50,8 @@ assert_eq!(input.current().unwrap(), Some(&b'k'));
 `current()` and `peek()` return `Ok(None)` when the requested byte is at or past EOF. The exact lookahead methods return `Error::UnexpectedEof` if there are too few bytes. If `peek_exact_into()` returns an error, the output slice is unchanged.
 
 `peek_until_into()` checks match offsets up to and including `out.len()`. A match at the current position returns `Ok(Some(0))`. If EOF leaves too few bytes to check the next offset, it returns `Ok(None)`; if all allowed offsets are checked without a match, it returns `Error::OutputTooSmall`. An empty pattern returns `Error::EmptyPattern`. On `Ok(None)` or any error, `out` is unchanged.
+
+`peek_until()` uses `max_len` in place of `out.len()` and follows the same search rules. It returns an empty vector for a match at the current position and only allocates the result after finding a match.
 
 The read buffer size does not limit lookahead. When a request crosses the buffer boundary, `BufInput` preserves any unread bytes in a secondary buffer before refilling the primary buffer.
 

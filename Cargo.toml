@@ -1,6 +1,6 @@
 [package]
 name = "bufinput"
-version = "2.0.0"
+version = "2.0.1"
 description = "Buffered byte input with lookahead for lexers"
 license = "MIT"
 repository = "https://github.com/ASUKA-LANGLEY-SOHRYU/bufinput"
