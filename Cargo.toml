@@ -6,4 +6,10 @@ license = "MIT"
 repository = "https://github.com/ASUKA-LANGLEY-SOHRYU/bufinput"
 edition = "2024"
 
+[features]
+core-alphabets = []
+http-alphabets = ["core-alphabets"]
+json-alphabets = ["core-alphabets"]
+full = ["http-alphabets", "json-alphabets"]
+
 [dependencies]

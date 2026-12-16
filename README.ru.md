@@ -44,6 +44,7 @@ assert_eq!(input.current().unwrap(), Some(&b'k'));
 | `peek_exact_into(out)` | Заполняет переданный срез, не потребляя байты и не создавая вектор для результата. |
 | `peek_until(pattern, max_len)` | Возвращает байты до первого совпадения как `Ok(Some(Vec<u8>))`, не потребляя их. Длина результата не превышает `max_len` байтов; сам шаблон в результат не входит. |
 | `peek_until_into(out, pattern)` | Копирует в `out` байты до первого совпадения, не потребляя их, и возвращает `Ok(Some(n))`, где `n` — число скопированных байтов. |
+| `peek_while(accepts, max_len)` | Возвращает подряд идущие байты, которые принимает предикат, не потребляя их. |
 | `consume(count)` | Продвигает позицию на `count` байтов и возвращает первый потреблённый байт. Если байтов не хватает, возвращает `Ok(None)` и оставляет позицию на месте. |
 | `expect(pattern)` | Потребляет следующие байты, если они совпадают с `pattern`, и возвращает `Ok(())`. При несовпадении возвращает `Error::PatternMismatch`. При любой ошибке позиция не меняется. |
 
@@ -53,10 +54,38 @@ assert_eq!(input.current().unwrap(), Some(&b'k'));
 
 `peek_until()` использует `max_len` вместо `out.len()` и ищет по тем же правилам. При совпадении на текущей позиции он возвращает пустой вектор. Память под результат выделяется только после нахождения совпадения.
 
+`peek_while()` принимает байтовый предикат (`FnMut(u8) -> bool`) и останавливается на первом неподходящем байте или в конце ввода. Если подошло ровно `max_len` байтов, метод проверяет ещё один: если тот тоже подходит, возвращает `Error::OutputTooSmall`, чтобы не обрезать результат. Если не подошёл ни один байт, возвращается пустой вектор.
+
 Размер буфера чтения не ограничивает предпросмотр. Когда запрос выходит за границу буфера, `BufInput` сохраняет непрочитанные байты в дополнительном буфере, прежде чем заполнить основной заново.
+
+## Опциональные байтовые алфавиты
+
+Для собственного предиката фичи не нужны. Чтобы использовать готовые HTTP-предикаты, включи `http-alphabets` в `Cargo.toml` проекта, который подключает `bufinput`:
+
+```toml
+[dependencies]
+bufinput = { version = "2", features = ["http-alphabets"] }
+```
+
+```rust
+use bufinput::{BufInput, alphabet::http::token};
+
+let mut input = BufInput::new(&b"Content-Type: text/plain"[..]);
+assert_eq!(input.peek_while(token, 64).unwrap(), b"Content-Type");
+```
+
+| Фича | Предикаты |
+| --- | --- |
+| `core-alphabets` | `alphabet::core`: `alpha`, `digit`, `hexdig`, `sp`, `htab` и `vchar`. |
+| `http-alphabets` | `alphabet::http`: `token`, `whitespace`, `obs_text`, `qdtext` и `quoted_pair_byte`. Также включает `core-alphabets`. |
+| `json-alphabets` | `alphabet::json`: `whitespace`, `unescaped_string_byte`, `simple_escape` и `nonzero_digit`. Также включает `core-alphabets`. |
+| `full` | Включает все фичи с алфавитами. |
+
+JSON-предикаты проверяют отдельные байты. Проверку UTF-8, экранирований и структуры чисел выполняет парсер.
 
 ## Тесты
 
 ```sh
 cargo test
+cargo test --features full
 ```

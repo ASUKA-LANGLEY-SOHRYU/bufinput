@@ -44,6 +44,7 @@ assert_eq!(input.current().unwrap(), Some(&b'k'));
 | `peek_exact_into(out)` | Fills a caller-provided slice without consuming bytes or allocating a result vector. |
 | `peek_until(pattern, max_len)` | Returns the bytes before the first match as `Ok(Some(Vec<u8>))`, without consuming them. The result is limited to `max_len` bytes, excluding the pattern. |
 | `peek_until_into(out, pattern)` | Copies bytes before the first match into `out` without consuming them and returns `Ok(Some(n))` with the number copied. |
+| `peek_while(accepts, max_len)` | Returns consecutive bytes accepted by a predicate, without consuming them. |
 | `consume(count)` | Advances by `count` bytes and returns the first byte consumed. If too few bytes remain, returns `Ok(None)` and leaves the position unchanged. |
 | `expect(pattern)` | Consumes the next bytes if they match `pattern` and returns `Ok(())`. A mismatch returns `Error::PatternMismatch`. Any error leaves the position unchanged. |
 
@@ -53,10 +54,38 @@ assert_eq!(input.current().unwrap(), Some(&b'k'));
 
 `peek_until()` uses `max_len` in place of `out.len()` and follows the same search rules. It returns an empty vector for a match at the current position and only allocates the result after finding a match.
 
+`peek_while()` takes a byte predicate (`FnMut(u8) -> bool`) and stops at the first rejected byte or EOF. If the prefix is exactly `max_len` bytes, it checks one more byte: another accepted byte returns `Error::OutputTooSmall` instead of a truncated result. If no bytes are accepted, it returns an empty vector.
+
 The read buffer size does not limit lookahead. When a request crosses the buffer boundary, `BufInput` preserves any unread bytes in a secondary buffer before refilling the primary buffer.
+
+## Optional byte alphabets
+
+`peek_while()` works with custom predicates without any features. To use the built-in HTTP predicates, enable `http-alphabets` in the consuming project's `Cargo.toml`:
+
+```toml
+[dependencies]
+bufinput = { version = "2", features = ["http-alphabets"] }
+```
+
+```rust
+use bufinput::{BufInput, alphabet::http::token};
+
+let mut input = BufInput::new(&b"Content-Type: text/plain"[..]);
+assert_eq!(input.peek_while(token, 64).unwrap(), b"Content-Type");
+```
+
+| Feature | Predicates |
+| --- | --- |
+| `core-alphabets` | `alphabet::core`: `alpha`, `digit`, `hexdig`, `sp`, `htab`, and `vchar`. |
+| `http-alphabets` | `alphabet::http`: `token`, `whitespace`, `obs_text`, `qdtext`, and `quoted_pair_byte`. Also enables `core-alphabets`. |
+| `json-alphabets` | `alphabet::json`: `whitespace`, `unescaped_string_byte`, `simple_escape`, and `nonzero_digit`. Also enables `core-alphabets`. |
+| `full` | Enables all alphabet features. |
+
+JSON predicates classify bytes; UTF-8 and the structure of escapes and numbers must still be validated by the parser.
 
 ## Tests
 
 ```sh
 cargo test
+cargo test --features full
 ```

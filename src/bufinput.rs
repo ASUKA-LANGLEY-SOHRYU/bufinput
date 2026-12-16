@@ -40,7 +40,7 @@ pub enum Error {
     EmptyPattern,
     /// The next bytes did not match the expected pattern.
     PatternMismatch,
-    /// No match was found within the permitted output length.
+    /// The lookahead could not be completed within the permitted output length.
     OutputTooSmall,
     /// The consume count was zero or a lookahead length overflowed.
     InvalidBytesCount,
@@ -63,7 +63,7 @@ impl fmt::Display for Error {
             Self::InvalidSliceSize => formatter.write_str("exact lookahead length must be nonzero"),
             Self::EmptyPattern => formatter.write_str("byte pattern must be nonempty"),
             Self::PatternMismatch => formatter.write_str("input does not match expected bytes"),
-            Self::OutputTooSmall => formatter.write_str("no match within the output length limit"),
+            Self::OutputTooSmall => formatter.write_str("lookahead exceeds the output limit"),
             Self::InvalidBytesCount => formatter.write_str("invalid consume count or peek offset"),
             Self::UnexpectedEof => formatter.write_str("unexpected end of input"),
             Self::IO(error) => write!(formatter, "input read failed: {error}"),
@@ -191,6 +191,55 @@ impl<R: Read> BufInput<R> {
 
         self.advance(pattern.len());
         Ok(())
+    }
+
+    /// Returns consecutive bytes accepted by `accepts`, without consuming them.
+    ///
+    /// The predicate is called once per inspected byte, in input order.
+    /// The first rejected byte is excluded. EOF or a rejection at the
+    /// current position yields an empty vector.
+    ///
+    /// If `max_len` bytes are accepted, the next byte is checked to
+    /// distinguish a complete prefix from one that exceeds the limit.
+    /// This also applies when `max_len` is zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::OutputTooSmall` if more than `max_len` consecutive
+    /// bytes are accepted, `Error::IO` if the underlying reader fails, or
+    /// `Error::InvalidBytesCount` if a lookahead offset overflows.
+    /// The logical input position is unchanged on any error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use bufinput::BufInput;
+    ///
+    /// let mut input = BufInput::with_capacity(&b"123:rest"[..], 2).unwrap();
+    /// let digits = input.peek_while(|byte| matches!(byte, b'0'..=b'9'), 3).unwrap();
+    /// assert_eq!(digits, b"123");
+    /// assert_eq!(input.current().unwrap(), Some(&b'1'));
+    /// ```
+    pub fn peek_while(
+        &mut self,
+        mut accepts: impl FnMut(u8) -> bool,
+        max_len: usize,
+    ) -> Result<Vec<u8>, Error> {
+        let mut count = 0;
+        while let Some(&byte) = self.peek(count)? {
+            if !accepts(byte) {
+                break;
+            }
+            if count == max_len {
+                return Err(Error::OutputTooSmall);
+            }
+            count += 1;
+        }
+
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        self.peek_exact(count)
     }
 
     /// Copies the next `count` bytes into a new vector without consuming them.
@@ -659,6 +708,55 @@ mod tests {
     }
 
     #[test]
+    fn peek_while_checks_bytes_in_order_across_reads_without_consuming() {
+        let mut input = input(b"x123:rest", 2);
+        let mut inspected = Vec::new();
+
+        assert_eq!(input.consume(1).unwrap(), Some(b'x'));
+        let digits = input
+            .peek_while(
+                |byte| {
+                    inspected.push(byte);
+                    matches!(byte, b'0'..=b'9')
+                },
+                3,
+            )
+            .unwrap();
+
+        assert_eq!(digits, b"123");
+        assert_eq!(inspected, b"123:");
+        input.expect(b"123").unwrap();
+        assert_eq!(input.current().unwrap(), Some(&b':'));
+    }
+
+    #[test]
+    fn peek_while_rejects_a_prefix_over_the_limit_but_accepts_exact_eof() {
+        let mut input = input(b"123", 1);
+        let digits = |byte| matches!(byte, b'0'..=b'9');
+
+        assert!(matches!(
+            input.peek_while(digits, 2),
+            Err(Error::OutputTooSmall)
+        ));
+        assert_eq!(input.current().unwrap(), Some(&b'1'));
+        assert_eq!(input.peek_while(digits, 3).unwrap(), b"123");
+        assert_eq!(input.peek_while(digits, usize::MAX).unwrap(), b"123");
+    }
+
+    #[test]
+    fn peek_while_handles_an_empty_prefix_and_a_zero_limit() {
+        let mut input = input(b":", 1);
+
+        assert!(input.peek_while(|_| false, 0).unwrap().is_empty());
+        assert!(matches!(
+            input.peek_while(|_| true, 0),
+            Err(Error::OutputTooSmall)
+        ));
+        input.expect(b":").unwrap();
+        assert!(input.peek_while(|_| true, 0).unwrap().is_empty());
+    }
+
+    #[test]
     fn peek_until_respects_limit_and_returns_an_owned_prefix() {
         let mut input = input(b"key::value", 1);
 
@@ -764,6 +862,23 @@ mod tests {
             }
             self.bytes.read(out)
         }
+    }
+
+    #[test]
+    fn peek_while_can_retry_after_an_io_error_at_the_limit() {
+        let reader = ErrorOnceReader {
+            bytes: Cursor::new(b"12:"),
+            error: Some(io::ErrorKind::WouldBlock),
+        };
+        let mut input = BufInput::with_capacity(reader, 2).unwrap();
+        let digits = |byte| matches!(byte, b'0'..=b'9');
+
+        assert!(matches!(
+            input.peek_while(digits, 2),
+            Err(Error::IO(error)) if error.kind() == io::ErrorKind::WouldBlock
+        ));
+        assert_eq!(input.current().unwrap(), Some(&b'1'));
+        assert_eq!(input.peek_while(digits, 2).unwrap(), b"12");
     }
 
     #[test]
