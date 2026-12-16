@@ -1,5 +1,7 @@
 use std::{fmt, io::Read};
 
+use crate::pattern::Pattern;
+
 /// Buffered byte input with lookahead over a reader.
 ///
 /// Lookahead can read ahead from the underlying reader while leaving the
@@ -242,6 +244,46 @@ impl<R: Read> BufInput<R> {
         self.peek_exact(count)
     }
 
+    /// Looks ahead for a complete match of `pattern` at the current position.
+    ///
+    /// The matcher follows the pattern until it cannot continue or reaches EOF.
+    /// It returns `Ok(None)` if the pattern is incomplete at that point, even
+    /// if a shorter prefix matched earlier. The byte that stops the matcher
+    /// is excluded from the result. An empty match returns `Ok(Some(Vec::new()))`.
+    /// The logical position never advances.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::OutputTooSmall` if the byte at offset `max_len` can
+    /// continue a match still in progress. This avoids returning a truncated
+    /// match when completing the pattern requires looking beyond the limit.
+    /// Also propagates reader errors and lookahead offset overflow.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use bufinput::{BufInput, pattern::{Pattern, Quantifier, Rule}};
+    ///
+    /// let pattern = Pattern::compile(&Rule::Sequence(vec![
+    ///     Rule::Repeat(Box::new(Rule::Byte(b'A')), Quantifier::Optional),
+    ///     Rule::Repeat(Box::new(Rule::Byte(b' ')), Quantifier::OneOrMore),
+    /// ]));
+    /// let mut input = BufInput::with_capacity(&b"A  !"[..], 2).unwrap();
+    /// assert_eq!(input.peek_pattern(&pattern, 3).unwrap().unwrap(), b"A  ");
+    /// assert_eq!(input.current().unwrap(), Some(&b'A'));
+    /// ```
+    pub fn peek_pattern(
+        &mut self,
+        pattern: &Pattern,
+        max_len: usize,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        match pattern.match_len(|offset| Ok(self.peek(offset)?.copied()), max_len)? {
+            Some(0) => Ok(Some(Vec::new())),
+            Some(count) => self.peek_exact(count).map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// Copies the next `count` bytes into a new vector without consuming them.
     ///
     /// # Errors
@@ -445,6 +487,7 @@ impl<R: Read> BufInput<R> {
 #[cfg(test)]
 mod tests {
     use super::{BufInput, Error};
+    use crate::pattern::{Pattern, Quantifier, Rule, Transition};
     use std::io::{self, Cursor, Read};
 
     fn input(bytes: &[u8], capacity: usize) -> BufInput<Cursor<Vec<u8>>> {
@@ -717,7 +760,7 @@ mod tests {
             .peek_while(
                 |byte| {
                     inspected.push(byte);
-                    matches!(byte, b'0'..=b'9')
+                    byte.is_ascii_digit()
                 },
                 3,
             )
@@ -730,6 +773,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::manual_is_ascii_check)]
     fn peek_while_rejects_a_prefix_over_the_limit_but_accepts_exact_eof() {
         let mut input = input(b"123", 1);
         let digits = |byte| matches!(byte, b'0'..=b'9');
@@ -754,6 +798,168 @@ mod tests {
         ));
         input.expect(b":").unwrap();
         assert!(input.peek_while(|_| true, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn peek_pattern_matches_static_and_runtime_tables_the_same_way() {
+        fn digit(byte: u8) -> bool {
+            byte.is_ascii_digit()
+        }
+
+        static STATIC: Pattern = Pattern::from_static(
+            &[
+                &[Transition::Byte { byte: b'A', to: 1 }],
+                &[Transition::Class {
+                    accepts: digit,
+                    to: 2,
+                }],
+                &[Transition::Epsilon { to: 1 }, Transition::Epsilon { to: 3 }],
+                &[],
+            ],
+            0,
+            3,
+        );
+        let compiled = Pattern::compile(&Rule::Sequence(vec![
+            Rule::Byte(b'A'),
+            Rule::Repeat(Box::new(Rule::Class(digit)), Quantifier::OneOrMore),
+        ]));
+
+        for pattern in [&STATIC, &compiled] {
+            let mut matching = input(b"A123,", 1);
+            assert_eq!(matching.peek_pattern(pattern, 4).unwrap().unwrap(), b"A123");
+            assert_eq!(matching.current().unwrap(), Some(&b'A'));
+
+            let mut incomplete = input(b"A,", 1);
+            assert_eq!(incomplete.peek_pattern(pattern, 4).unwrap(), None);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::manual_is_ascii_check)]
+    fn peek_pattern_leaves_room_for_the_rule_after_a_repetition() {
+        let digits = || Rule::Class(|byte| matches!(byte, b'0'..=b'9'));
+        let pattern = Pattern::compile(&Rule::Sequence(vec![
+            Rule::Repeat(Box::new(digits()), Quantifier::OneOrMore),
+            digits(),
+        ]));
+        let mut input = input(b"x12,", 1);
+        input.expect(b"x").unwrap();
+
+        assert_eq!(input.peek_pattern(&pattern, 2).unwrap().unwrap(), b"12");
+        assert_eq!(input.current().unwrap(), Some(&b'1'));
+        input.expect(b"12").unwrap();
+        assert_eq!(input.current().unwrap(), Some(&b','));
+        assert_eq!(input.peek_pattern(&pattern, 2).unwrap(), None);
+    }
+
+    #[test]
+    fn peek_pattern_does_not_fall_back_to_an_earlier_alternative() {
+        let pattern = Pattern::compile(&Rule::Either(vec![
+            Rule::Byte(b'a'),
+            Rule::Sequence(vec![Rule::Byte(b'a'), Rule::Byte(b'b'), Rule::Byte(b'c')]),
+        ]));
+        for (bytes, expected) in [(b"abc,".as_slice(), b"abc".as_slice()), (b"a,", b"a")] {
+            let mut input = input(bytes, 1);
+            assert_eq!(input.peek_pattern(&pattern, 3).unwrap().unwrap(), expected);
+        }
+        let mut input = input(b"ab", 1);
+        assert_eq!(input.peek_pattern(&pattern, 3).unwrap(), None);
+        assert_eq!(input.current().unwrap(), Some(&b'a'));
+    }
+
+    #[test]
+    fn peek_pattern_dead_alternative_does_not_hide_a_match() {
+        let just_a = Pattern::compile(&Rule::Byte(b'a'));
+        let a_or_dead_end = Pattern::compile(&Rule::Either(vec![
+            Rule::Byte(b'a'),
+            Rule::Sequence(vec![
+                Rule::Byte(b'a'),
+                Rule::Byte(b'b'),
+                Rule::Either(vec![]), // This rule can never match.
+            ]),
+        ]));
+        let mut input = input(b"ab,", 1);
+
+        // An alternative that can never match should not change the result.
+        for max_len in [1, 3] {
+            assert_eq!(
+                input.peek_pattern(&just_a, max_len).unwrap(),
+                Some(vec![b'a'])
+            );
+            assert_eq!(
+                input.peek_pattern(&a_or_dead_end, max_len).unwrap(),
+                Some(vec![b'a'])
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::manual_is_ascii_check)]
+    fn peek_pattern_rejects_an_incomplete_fraction() {
+        let digits = || {
+            Rule::Repeat(
+                Box::new(Rule::Class(|byte| matches!(byte, b'0'..=b'9'))),
+                Quantifier::OneOrMore,
+            )
+        };
+        let pattern = Pattern::compile(&Rule::Sequence(vec![
+            digits(),
+            Rule::Repeat(
+                Box::new(Rule::Sequence(vec![Rule::Byte(b'.'), digits()])),
+                Quantifier::Optional,
+            ),
+        ]));
+
+        for bytes in [b"12.".as_slice(), b"12.,"] {
+            let mut input = input(bytes, 1);
+            assert_eq!(input.peek_pattern(&pattern, 8).unwrap(), None);
+            assert_eq!(input.current().unwrap(), Some(&b'1'));
+        }
+        for (bytes, expected) in [(b"12,".as_slice(), b"12".as_slice()), (b"12.5,", b"12.5")] {
+            let mut input = input(bytes, 1);
+            assert_eq!(input.peek_pattern(&pattern, 8).unwrap().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn peek_pattern_handles_empty_matches_and_epsilon_cycles() {
+        let pattern = Pattern::compile(&Rule::Repeat(
+            Box::new(Rule::Repeat(
+                Box::new(Rule::Byte(b'a')),
+                Quantifier::Optional,
+            )),
+            Quantifier::ZeroOrMore,
+        ));
+        let mut input = input(b"aa!", 1);
+
+        assert_eq!(input.peek_pattern(&pattern, 2).unwrap().unwrap(), b"aa");
+        input.expect(b"aa").unwrap();
+        assert_eq!(input.peek_pattern(&pattern, 0).unwrap(), Some(Vec::new()));
+        assert_eq!(
+            input
+                .peek_pattern(&Pattern::compile(&Rule::Either(vec![])), 0)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn peek_pattern_distinguishes_an_exact_limit_from_a_possible_longer_match() {
+        let pattern = Pattern::compile(&Rule::Either(vec![
+            Rule::Byte(b'a'),
+            Rule::Sequence(vec![Rule::Byte(b'a'), Rule::Byte(b'b'), Rule::Byte(b'c')]),
+        ]));
+        let mut input = input(b"abc!", 1);
+
+        assert!(matches!(
+            input.peek_pattern(&pattern, 1),
+            Err(Error::OutputTooSmall)
+        ));
+        assert_eq!(input.available(), 2);
+        assert_eq!(input.current().unwrap(), Some(&b'a'));
+        assert_eq!(input.peek_pattern(&pattern, 3).unwrap().unwrap(), b"abc");
+        // A terminal match doesn't need to read beyond its last byte.
+        assert_eq!(input.available(), 3);
     }
 
     #[test]
@@ -865,6 +1071,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::manual_is_ascii_check)]
     fn peek_while_can_retry_after_an_io_error_at_the_limit() {
         let reader = ErrorOnceReader {
             bytes: Cursor::new(b"12:"),

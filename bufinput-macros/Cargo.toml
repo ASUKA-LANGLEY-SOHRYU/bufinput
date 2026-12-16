@@ -1,0 +1,16 @@
+[package]
+name = "bufinput-macros"
+version = "0.1.0"
+description = "Procedural macros for bufinput"
+license-file = "../LICENSE.txt"
+repository = "https://github.com/ASUKA-LANGLEY-SOHRYU/bufinput"
+edition = "2024"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+bufinput-pattern-core = { version = "0.1.0", path = "../bufinput-pattern-core" }
+proc-macro-crate = "3"
+quote = "1"
+syn = { version = "2", features = ["full"] }

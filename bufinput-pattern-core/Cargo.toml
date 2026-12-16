@@ -1,0 +1,7 @@
+[package]
+name = "bufinput-pattern-core"
+version = "0.1.0"
+description = "Shared byte-pattern compiler for bufinput"
+license-file = "../LICENSE.txt"
+repository = "https://github.com/ASUKA-LANGLEY-SOHRYU/bufinput"
+edition = "2024"

@@ -2,12 +2,12 @@
 
 /// Returns whether `byte` is an ASCII digit (`0` through `9`).
 pub fn digit(byte: u8) -> bool {
-    matches!(byte, b'0'..=b'9')
+    byte.is_ascii_digit()
 }
 
 /// Returns whether `byte` is an ASCII letter (`A`–`Z` or `a`–`z`).
 pub fn alpha(byte: u8) -> bool {
-    matches!(byte, b'A'..=b'Z' | b'a'..=b'z')
+    byte.is_ascii_alphabetic()
 }
 
 /// Returns whether `byte` is an ASCII hexadecimal digit (`0`–`9`, `A`–`F`, or `a`–`f`).

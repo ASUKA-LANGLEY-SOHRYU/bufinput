@@ -4,7 +4,7 @@
 
 `bufinput` is a Rust library for buffered byte input with lookahead. It is designed for lexers and parsers that need to inspect upcoming bytes before deciding how many to consume. It provides the input layer; tokenization is left to the caller.
 
-`BufInput` wraps any `std::io::Read` source. Lookahead may read ahead from the source, but it does not advance the logical input position. The library has no external dependencies.
+`BufInput` wraps any `std::io::Read` source. Lookahead may read ahead from the source, but it does not advance the logical input position. By default, the library has no third-party dependencies.
 
 ## Example
 
@@ -45,6 +45,7 @@ assert_eq!(input.current().unwrap(), Some(&b'k'));
 | `peek_until(pattern, max_len)` | Returns the bytes before the first match as `Ok(Some(Vec<u8>))`, without consuming them. The result is limited to `max_len` bytes, excluding the pattern. |
 | `peek_until_into(out, pattern)` | Copies bytes before the first match into `out` without consuming them and returns `Ok(Some(n))` with the number copied. |
 | `peek_while(accepts, max_len)` | Returns consecutive bytes accepted by a predicate, without consuming them. |
+| `peek_pattern(pattern, max_len)` | Looks for a complete match of a compiled byte pattern at the current position, without consuming it. |
 | `consume(count)` | Advances by `count` bytes and returns the first byte consumed. If too few bytes remain, returns `Ok(None)` and leaves the position unchanged. |
 | `expect(pattern)` | Consumes the next bytes if they match `pattern` and returns `Ok(())`. A mismatch returns `Error::PatternMismatch`. Any error leaves the position unchanged. |
 
@@ -55,6 +56,8 @@ assert_eq!(input.current().unwrap(), Some(&b'k'));
 `peek_until()` uses `max_len` in place of `out.len()` and follows the same search rules. It returns an empty vector for a match at the current position and only allocates the result after finding a match.
 
 `peek_while()` takes a byte predicate (`FnMut(u8) -> bool`) and stops at the first rejected byte or EOF. If the prefix is exactly `max_len` bytes, it checks one more byte: another accepted byte returns `Error::OutputTooSmall` instead of a truncated result. If no bytes are accepted, it returns an empty vector.
+
+`peek_pattern()` returns `Ok(Some(bytes))` for a complete match or `Ok(None)` if no match completes. If the matcher follows a continuation that never completes, it does not fall back to an earlier match. A match can stop before a delimiter, leaving it outside the result. If the first byte beyond `max_len` can continue the match, the method returns `Error::OutputTooSmall`.
 
 The read buffer size does not limit lookahead. When a request crosses the buffer boundary, `BufInput` preserves any unread bytes in a secondary buffer before refilling the primary buffer.
 
@@ -79,9 +82,37 @@ assert_eq!(input.peek_while(token, 64).unwrap(), b"Content-Type");
 | `core-alphabets` | `alphabet::core`: `alpha`, `digit`, `hexdig`, `sp`, `htab`, and `vchar`. |
 | `http-alphabets` | `alphabet::http`: `token`, `whitespace`, `obs_text`, `qdtext`, and `quoted_pair_byte`. Also enables `core-alphabets`. |
 | `json-alphabets` | `alphabet::json`: `whitespace`, `unescaped_string_byte`, `simple_escape`, and `nonzero_digit`. Also enables `core-alphabets`. |
-| `full` | Enables all alphabet features. |
 
 JSON predicates classify bytes; UTF-8 and the structure of escapes and numbers must still be validated by the parser.
+
+## Byte patterns
+
+`Pattern::compile(&rule)` builds a reusable pattern from a `Rule` at runtime and needs no feature. `Pattern::from_static()` borrows a precompiled transition table. To write a pattern using macro syntax and compile its table at build time, enable `macros` in the consuming project's `Cargo.toml`:
+
+```toml
+[dependencies]
+bufinput = { version = "2.1", features = ["macros"] }
+```
+
+The `full` feature enables both the macro and all byte alphabets.
+
+```rust
+use bufinput::{BufInput, pattern};
+
+fn digit(byte: u8) -> bool {
+    matches!(byte, b'0'..=b'9')
+}
+
+static DECIMAL: pattern::Pattern = pattern!(b'-'? {digit}+ (b'.' {digit}+)?);
+let mut input = BufInput::new(&b"-12.5,"[..]);
+assert_eq!(input.peek_pattern(&DECIMAL, 16).unwrap().unwrap(), b"-12.5");
+input.expect(b"-12.5").unwrap();
+assert_eq!(input.current().unwrap(), Some(&b','));
+```
+
+Use byte literals, predicates in braces, and parentheses for groups. `?`, `+`, and `*` apply to the preceding item, juxtaposition builds a sequence, and `|` separates alternatives.
+
+The example matches a decimal token, not the entire input. For protocols such as JSON, encode the remaining number rules and check the delimiter separately.
 
 ## Tests
 
